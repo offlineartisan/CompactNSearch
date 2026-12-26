@@ -1,0 +1,5 @@
+-- Re-export exact scalar specifications from `compactnsearch_base` and lane helpers from `dsp_core`
+-- (zero duplicated definitions).
+
+pub from Rattle.compactnsearch_base.specs use filter_hits, hit_slot, in_radius64, sqdist3_64
+pub from Rattle.dsp_core.specs.Lanes use clane_f64, lane_f64

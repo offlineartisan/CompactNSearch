@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.compactnsearch_opt.crate.given use filter_cell_opt-given, sqdist3_batch_opt-given
+from Rattle.compactnsearch_opt.specs use clane_f64, filter_hits, lane_f64, sqdist3_64
+from native.List use length, take
+from std.Path use ◌≡◌
+
+abbrev pub sqdist3_batch_opt {𝓁} : sqdist3_batch_opt-given {𝓁, _}
+sqdist3_batch_opt = record {
+  simd = λ now.
+    (now.i ≤ now.n)
+    × (length now.out.old ≡ length now.args.out.old)
+    × ((k : ℕ) → k < now.i →
+        clane_f64 now.out.old k
+        ≡ sqdist3_64 now.ax now.ay now.az
+            (lane_f64 now.cx.now k) (lane_f64 now.cy.now k) (lane_f64 now.cz.now k))
+    × ((k : ℕ) → now.i ≤ k → lane_f64 now.out.old k ≡ lane_f64 now.args.out.old k);
+  simd-measure = λ now. now.n - now.i;
+  tail = λ now.
+    (now.i ≤ now.n)
+    × (length now.out.old ≡ length now.args.out.old)
+    × ((k : ℕ) → k < now.i →
+        clane_f64 now.out.old k
+        ≡ sqdist3_64 now.ax now.ay now.az
+            (lane_f64 now.cx.now k) (lane_f64 now.cy.now k) (lane_f64 now.cz.now k))
+    × ((k : ℕ) → now.i ≤ k → lane_f64 now.out.old k ≡ lane_f64 now.args.out.old k);
+  tail-measure = λ now. now.n - now.i;
+}
+
+abbrev pub filter_cell_opt {𝓁} : filter_cell_opt-given {𝓁, _}
+filter_cell_opt = record {
+  loop-b = λ now.
+    (now.b_begin ≤ now.b)
+    × (now.b ≤ now.b_end)
+    × (now.n_hits ≤ now.b - now.b_begin)
+    × (length now.hits.old ≡ length now.args.hits.old)
+    × (take now.n_hits now.hits.old
+       ≡ filter_hits now.ax now.ay now.az now.r2
+           now.cx.now now.cy.now now.cz.now now.b_begin (now.b - now.b_begin));
+  loop-b-measure = λ now. now.b_end - now.b;
+}

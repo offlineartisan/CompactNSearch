@@ -1,0 +1,442 @@
+from RattleGenerated.Prelude use ThisTarget, inl, inr, ◌≢◌
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.compactnsearch_opt.crate.needs use
+    filter_cell_opt-loop-b-preserved-goal, push_hit_if-returns-clause-prefix-goal,
+    sqdist3_batch_opt-simd-preserved-goal, sqdist3_batch_opt-tail-preserved-goal,
+    sqdist3_f64x4-returns-goal
+from Rattle.compactnsearch_opt.specs use clane_f64, filter_hits, hit_slot, in_radius64, lane_f64, sqdist3_64
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Lemmas.Numbers.Simd use test_bit-bitmask
+from Rattle.dsp_core.specs.Lemmas.Canon use canon, lt_canon_l
+from Rattle.dsp_core.specs.Lemmas.SimdLanes64 use
+    elem_lane_f64, simd_add64_cc, simd_lt64, simd_mul64_cc, simd_op64
+from RattleIeee.Arithmetic use add, mul, sub
+from RattleIeee.Compare use lt
+from RattleIeee.Float use Float, binary64, canonical_nan, canonicalize
+from native.Bits use digit_laws, test_bit
+from native.Bool use eqb
+from native.List use elements, get_or, length, lengths, replicate, set, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Updating index `n` does not alter `take n xs`.
+opt_take_set_at : {A : Type 0} (xs : List A) (n : ℕ) (v : A) → take n (set xs n v) ≡ take n xs
+opt_take_set_at [] _ _ = refl
+opt_take_set_at (_ ∷ _) zero _ = refl
+opt_take_set_at (x ∷ xs) (suc n) v = ap (λ ys. x ∷ ys) (opt_take_set_at xs n v)
+
+-- Setting index `n < length xs` and taking `n + 1` appends `[v]` to `take n xs`.
+opt_take_suc_set_at :
+    {A : Type 0} (xs : List A) (n : ℕ) (v : A) → n < length xs
+    → take (suc n) (set xs n v) ≡ take n xs ++ [ v ]
+opt_take_suc_set_at [] _ _ lt = grind lt
+opt_take_suc_set_at (_ ∷ _) zero _ _ = refl
+opt_take_suc_set_at (x ∷ xs) (suc n) v lt = ap (λ ys. x ∷ ys) (opt_take_suc_set_at xs n v (grind lt))
+
+-- Reading lane `l < 4` of a splatted 4-lane vector returns the splatted scalar.
+splat_lane4 : (v : List Float) (x : Float) (l : ℕ) → v ≡ replicate 4 x → l < 4 → lane_f64 v l ≡ x
+unfolding replicate
+splat_lane4 v x zero eq _ = ap (λ ys. lane_f64 ys 0) eq
+splat_lane4 v x (suc zero) eq _ = ap (λ ys. lane_f64 ys 1) eq
+splat_lane4 v x (suc (suc zero)) eq _ = ap (λ ys. lane_f64 ys 2) eq
+splat_lane4 v x (suc (suc (suc zero))) eq _ = ap (λ ys. lane_f64 ys 3) eq
+splat_lane4 _ _ (suc (suc (suc (suc _)))) _ lt = absurd (omega lt)
+
+-- Step lemma for `filter_hits`: advancing from `b` to `b1 = b + 1`.
+opt_filter_hits_step :
+    (ax ay az r2 : Float) (cx cy cz : List Float) (b_begin b b1 : ℕ)
+    → b_begin ≤ b → b1 ≡ b + 1
+    → filter_hits ax ay az r2 cx cy cz b_begin (b1 - b_begin)
+      ≡ filter_hits ax ay az r2 cx cy cz b_begin (b - b_begin)
+        ++ hit_slot ax ay az r2 cx cy cz b
+opt_filter_hits_step ax ay az r2 cx cy cz b_begin b b1 le eq =
+    let step_eq : b1 - b_begin ≡ suc (b - b_begin) = omega in
+    let idx_eq : b_begin + (b - b_begin) ≡ b = omega in
+    ap (filter_hits ax ay az r2 cx cy cz b_begin) step_eq
+    ∙ ap (λ j. filter_hits ax ay az r2 cx cy cz b_begin (b - b_begin) ++ hit_slot ax ay az r2 cx cy cz j) idx_eq
+
+-- Bit extraction helpers for 4-bit masks.
+bit0_eq_test : (w : ℕ) → eqb (bit_and w 1) 1 ≡ test_bit w 0
+bit0_eq_test w = grind (digit_laws)
+
+bitk_eq_test : (w k : ℕ) → eqb (bit_and (w / (2 ^ k)) 1) 1 ≡ test_bit w k
+bitk_eq_test w k = grind (digit_laws)
+
+bit_mask_kept : (w m k : ℕ) → test_bit m k ≡ true → test_bit (bit_and w m) k ≡ test_bit w k
+bit_mask_kept w m k ht = grind (digit_laws, ht)
+
+pub ruleset default_tactic = (auto, with_elements, canon, elem_lane_f64, append-nil, append_assoc)
+
+-- ============================================================================
+-- 1. sqdist3_f64x4: bit-exact (0 ULP) lane-wise equivalence to sqdist3_64
+-- ============================================================================
+
+pub sqdist3_f64x4-returns {𝓁} : sqdist3_f64x4-returns-goal {𝓁}
+sqdist3_f64x4-returns known l lt =
+    let hdx = simd_op64 (sub binary64) known.args.ax known.args.bx known.sub-dx.result l
+                known.sub-dx.ensures.value
+                (omega (lt, known.ranges.ax-length))
+                (omega (lt, known.ranges.bx-length)) in
+    let hdy = simd_op64 (sub binary64) known.args.ay known.args.by known.sub-dy.result l
+                known.sub-dy.ensures.value
+                (omega (lt, known.ranges.ay-length))
+                (omega (lt, known.ranges.by-length)) in
+    let hdz = simd_op64 (sub binary64) known.args.az known.args.bz known.sub-dz.result l
+                known.sub-dz.ensures.value
+                (omega (lt, known.ranges.az-length))
+                (omega (lt, known.ranges.bz-length)) in
+    let hx2 = simd_mul64_cc known.sub-dx.result known.sub-dx.result known.mul-x2.result l
+                known.mul-x2.ensures.value
+                (omega (lt, known.sub-dx.range-length))
+                (omega (lt, known.sub-dx.range-length)) in
+    let hy2 = simd_mul64_cc known.sub-dy.result known.sub-dy.result known.mul-y2.result l
+                known.mul-y2.ensures.value
+                (omega (lt, known.sub-dy.range-length))
+                (omega (lt, known.sub-dy.range-length)) in
+    let hz2 = simd_mul64_cc known.sub-dz.result known.sub-dz.result known.mul-z2.result l
+                known.mul-z2.ensures.value
+                (omega (lt, known.sub-dz.range-length))
+                (omega (lt, known.sub-dz.range-length)) in
+    let hxy = simd_add64_cc known.mul-x2.result known.mul-y2.result known.add.result l
+                known.add.ensures.value
+                (omega (lt, known.mul-x2.range-length))
+                (omega (lt, known.mul-y2.range-length)) in
+    let hxyz = simd_add64_cc known.add.result known.mul-z2.result known.add-2.result l
+                 known.add-2.ensures.value
+                 (omega (lt, known.add.range-length))
+                 (omega (lt, known.mul-z2.range-length)) in
+    rw (hxyz, hxy, hx2, hy2, hz2, hdx, hdy, hdz) refl
+
+-- ============================================================================
+-- 2. sqdist3_batch_opt: 4-lane SIMD loop + scalar tail
+-- ============================================================================
+
+pub sqdist3_batch_opt-simd-preserved {𝓁} : sqdist3_batch_opt-simd-preserved-goal {𝓁}
+sqdist3_batch_opt-simd-preserved known =
+    let inv = known.simd.invariant in
+    let hlen : length known.borrow-store_f64x4.new ≡ length known.args.out.old =
+        known.store_f64x4.ensures.len ∙ inv.1 in
+    let hvals : (k : ℕ) → k < known.i.result →
+                  clane_f64 known.borrow-store_f64x4.new k
+                  ≡ sqdist3_64 known.args.ax known.args.ay known.args.az
+                      (lane_f64 known.args.cx.now k) (lane_f64 known.args.cy.now k) (lane_f64 known.args.cz.now k) =
+        λ k hk.
+          let cases : (k < known.simd.i) ⊎ (known.simd.i ≤ k) = omega in
+          elim cases
+          [ inl lt_i ↦
+              ap canonicalize (known.store_f64x4.ensures.before k lt_i) ∙ inv.2 k lt_i
+          | inr ge_i ↦
+              let l = k - known.simd.i in
+              let hl : l < 4 = omega (hk, known.i.is, ge_i) in
+              let hkl : known.simd.i + l ≡ k = omega ge_i in
+              let hstore : lane_f64 known.borrow-store_f64x4.new k ≡ lane_f64 known.sqdist3_f64x4-d2.result l =
+                  ap (lane_f64 known.borrow-store_f64x4.new) (sym hkl)
+                  ∙ known.store_f64x4.ensures.inside l hl in
+              let hax = splat_lane4 known.splat-vax.result known.args.ax l known.splat-vax.ensures.value hl in
+              let hay = splat_lane4 known.splat-vay.result known.args.ay l known.splat-vay.ensures.value hl in
+              let haz = splat_lane4 known.splat-vaz.result known.args.az l known.splat-vaz.ensures.value hl in
+              let hbx = known.load_f64x4-bx.ensures.value l hl ∙ ap (lane_f64 known.args.cx.now) hkl in
+              let hby = known.load_f64x4-by.ensures.value l hl ∙ ap (lane_f64 known.args.cy.now) hkl in
+              let hbz = known.load_f64x4-bz.ensures.value l hl ∙ ap (lane_f64 known.args.cz.now) hkl in
+              ap canonicalize hstore
+              ∙ known.sqdist3_f64x4-d2.ensures.value l hl
+              ∙ rw (hax, hay, haz, hbx, hby, hbz) refl
+          ] in
+    let hrest : (k : ℕ) → known.i.result ≤ k →
+                  lane_f64 known.borrow-store_f64x4.new k ≡ lane_f64 known.args.out.old k =
+        λ k hk.
+          known.store_f64x4.ensures.after k (omega (hk, known.i.is))
+          ∙ inv.3 k (omega (hk, known.i.is)) in
+    (omega (known.simd-test.is, known.i.is), hlen, hvals, hrest)
+
+pub sqdist3_batch_opt-tail-preserved {𝓁} : sqdist3_batch_opt-tail-preserved-goal {𝓁}
+sqdist3_batch_opt-tail-preserved known =
+    let inv = known.tail.invariant in
+    let hi_lt : known.tail.i < length known.tail.out =
+        omega (known.tail-test.is, known.requires.3, inv.1) in
+    let hlen : length (set known.tail.out known.tail.i known.sqdist3_scalar-out.result) ≡ length known.args.out.old =
+        grind (lengths, inv.1) in
+    let hbx = elem_lane_f64 known.args.cx.now known.tail.i known.tail.i known.element-cx.value refl known.element-cx.is in
+    let hby = elem_lane_f64 known.args.cy.now known.tail.i known.tail.i known.element-cy.value refl known.element-cy.is in
+    let hbz = elem_lane_f64 known.args.cz.now known.tail.i known.tail.i known.element-cz.value refl known.element-cz.is in
+    let hvals : (k : ℕ) → k < known.i.result →
+                  clane_f64 (set known.tail.out known.tail.i known.sqdist3_scalar-out.result) k
+                  ≡ sqdist3_64 known.args.ax known.args.ay known.args.az
+                      (lane_f64 known.args.cx.now k) (lane_f64 known.args.cy.now k) (lane_f64 known.args.cz.now k) =
+        λ k hk.
+          let cases : (k < known.tail.i) ⊎ (k ≡ known.tail.i) = omega (hk, known.i.is) in
+          elim cases
+          [ inl lt_i ↦
+              let hsame : lane_f64 (set known.tail.out known.tail.i known.sqdist3_scalar-out.result) k
+                          ≡ lane_f64 known.tail.out k =
+                  grind (elements, hi_lt, lt_i) in
+              ap canonicalize hsame ∙ inv.2 k lt_i
+          | inr eq_i ↦
+              let hset : lane_f64 (set known.tail.out known.tail.i known.sqdist3_scalar-out.result) k
+                         ≡ known.sqdist3_scalar-out.result =
+                  ap (lane_f64 (set known.tail.out known.tail.i known.sqdist3_scalar-out.result)) eq_i
+                  ∙ grind (elements, hi_lt) in
+              ap canonicalize hset
+              ∙ known.sqdist3_scalar-out.ensures.value
+              ∙ rw (hbx, hby, hbz, sym eq_i) refl
+          ] in
+    let hrest : (k : ℕ) → known.i.result ≤ k →
+                  lane_f64 (set known.tail.out known.tail.i known.sqdist3_scalar-out.result) k
+                  ≡ lane_f64 known.args.out.old k =
+        λ k hk.
+          let hsame : lane_f64 (set known.tail.out known.tail.i known.sqdist3_scalar-out.result) k
+                      ≡ lane_f64 known.tail.out k =
+              grind (elements, hi_lt, hk, known.i.is) in
+          hsame ∙ inv.3 k (omega (hk, known.i.is)) in
+    (omega (known.tail-test.is, known.i.is), hlen, hvals, hrest)
+
+-- ============================================================================
+-- 3. push_hit_if: branchless single-lane compaction
+-- ============================================================================
+
+pub push_hit_if-returns-clause-prefix {𝓁} : push_hit_if-returns-clause-prefix-goal {𝓁}
+push_hit_if-returns-clause-prefix known =
+    let cases : (known.args.bit ≡ 0) ⊎ (known.args.bit ≡ 1) = omega known.requires.1 in
+    elim cases
+    [ inl z ↦
+        let h0 : known.args.n_hits + known.args.bit ≡ known.args.n_hits = omega z in
+        ap (λ xs. take (known.args.n_hits + known.args.bit) xs) known.end-hits
+        ∙ ap (λ n. take n (set known.args.hits.old known.args.n_hits known.args.slot)) h0
+        ∙ opt_take_set_at known.args.hits.old known.args.n_hits known.args.slot
+        ∙ sym (append-nil _)
+        ∙ ap (λ b. take known.args.n_hits known.args.hits.old ++ cond (eqb b 1) [ known.args.slot ] []) (sym z)
+    | inr one ↦
+        let h1 : known.args.n_hits + known.args.bit ≡ suc known.args.n_hits = omega one in
+        ap (λ xs. take (known.args.n_hits + known.args.bit) xs) known.end-hits
+        ∙ ap (λ n. take n (set known.args.hits.old known.args.n_hits known.args.slot)) h1
+        ∙ opt_take_suc_set_at known.args.hits.old known.args.n_hits known.args.slot known.requires.0
+        ∙ ap (λ b. take known.args.n_hits known.args.hits.old ++ cond (eqb b 1) [ known.args.slot ] []) (sym one)
+    ]
+
+-- ============================================================================
+-- 4. filter_cell_opt: 4-lane AVX2 filter with tail mask == filter_cell_scalar
+-- ============================================================================
+
+pub filter_cell_opt-loop-b-preserved {𝓁} : filter_cell_opt-loop-b-preserved-goal {𝓁}
+filter_cell_opt-loop-b-preserved known =
+    let inv = known.loop-b.invariant in
+    let ax = known.args.ax in
+    let ay = known.args.ay in
+    let az = known.args.az in
+    let r2 = known.args.r2 in
+    let cx = known.args.cx.now in
+    let cy = known.args.cy.now in
+    let cz = known.args.cz.now in
+    let bb = known.args.b_begin in
+    let b = known.loop-b.b in
+    let raw = known.to_bitmask-raw_bits.result in
+    -- Every lane l < 4 of raw_bits equals in_radius64 at slot (b + l).
+    let lane_ok : (l : ℕ) → l < 4 →
+                    test_bit raw l
+                    ≡ in_radius64 ax ay az (lane_f64 cx (b + l)) (lane_f64 cy (b + l)) (lane_f64 cz (b + l)) r2 =
+        λ l hl.
+          let h1 : test_bit raw l ≡ get_or (Rattle.core.specs.Numbers.Simd.bools known.simd_lt.result) l false =
+              ap (λ w. test_bit w l) known.to_bitmask-raw_bits.ensures.bits
+              ∙ test_bit-bitmask (Rattle.core.specs.Numbers.Simd.bools known.simd_lt.result) l in
+          let h2 : get_or (Rattle.core.specs.Numbers.Simd.bools known.simd_lt.result) l false
+                   ≡ lt (lane_f64 known.sqdist3_f64x4-l2.result l) (lane_f64 known.splat-vr2.result l) =
+              simd_lt64 known.sqdist3_f64x4-l2.result known.splat-vr2.result known.simd_lt.result l
+                known.simd_lt.ensures.value
+                (omega (hl, known.sqdist3_f64x4-l2.range-length))
+                (omega (hl, known.splat-vr2.range-length)) in
+          let hax = splat_lane4 known.splat-vax.result ax l known.splat-vax.ensures.value hl in
+          let hay = splat_lane4 known.splat-vay.result ay l known.splat-vay.ensures.value hl in
+          let haz = splat_lane4 known.splat-vaz.result az l known.splat-vaz.ensures.value hl in
+          let hr2 = splat_lane4 known.splat-vr2.result r2 l known.splat-vr2.ensures.value hl in
+          let hbx = known.load_f64x4-bx.ensures.value l hl in
+          let hby = known.load_f64x4-by.ensures.value l hl in
+          let hbz = known.load_f64x4-bz.ensures.value l hl in
+          let hl2 = known.sqdist3_f64x4-l2.ensures.value l hl in
+          h1 ∙ h2
+          ∙ sym (lt_canon_l (lane_f64 known.sqdist3_f64x4-l2.result l) (lane_f64 known.splat-vr2.result l))
+          ∙ rw (hl2, hax, hay, haz, hbx, hby, hbz, hr2) refl in
+    let hlen : length known.borrow-push_hit_if-4.new ≡ length known.args.hits.old =
+        known.push_hit_if-n_hits-4.ensures.len
+        ∙ known.push_hit_if-n_hits-3.ensures.len
+        ∙ known.push_hit_if-n_hits-2.ensures.len
+        ∙ known.push_hit_if-n_hits.ensures.len
+        ∙ inv.3 in
+    -- Chain the 4 push_hit_if prefixes.
+    let hchain : take known.push_hit_if-n_hits-4.result known.borrow-push_hit_if-4.new
+                 ≡ (((filter_hits ax ay az r2 cx cy cz bb (b - bb)
+                      ++ cond (eqb known.b0.result 1) [ b ] [])
+                     ++ cond (eqb known.b1.result 1) [ b + 1 ] [])
+                    ++ cond (eqb known.b2.result 1) [ b + 2 ] [])
+                   ++ cond (eqb known.b3.result 1) [ b + 3 ] [] =
+        known.push_hit_if-n_hits-4.ensures.prefix
+        ∙ ap (λ xs. xs ++ cond (eqb known.b3.result 1) [ b + 3 ] [])
+            (known.push_hit_if-n_hits-3.ensures.prefix
+             ∙ ap (λ xs. xs ++ cond (eqb known.b2.result 1) [ b + 2 ] [])
+                 (known.push_hit_if-n_hits-2.ensures.prefix
+                  ∙ ap (λ xs. xs ++ cond (eqb known.b1.result 1) [ b + 1 ] [])
+                      (known.push_hit_if-n_hits.ensures.prefix
+                       ∙ ap (λ xs. xs ++ cond (eqb known.b0.result 1) [ b ] []) inv.4))) in
+    let hcount_sum : known.push_hit_if-n_hits-4.result
+                     ≡ known.loop-b.n_hits + known.b0.result + known.b1.result + known.b2.result + known.b3.result =
+        omega (known.push_hit_if-n_hits-4.ensures.count,
+               known.push_hit_if-n_hits-3.ensures.count,
+               known.push_hit_if-n_hits-2.ensures.count,
+               known.push_hit_if-n_hits.ensures.count) in
+    let hb0_test : eqb known.b0.result 1 ≡ test_bit known.if-rest-lt4.bits 0 =
+        ap (λ x. eqb x 1) known.b0.is ∙ bit0_eq_test known.if-rest-lt4.bits in
+    let hb1_test : eqb known.b1.result 1 ≡ test_bit known.if-rest-lt4.bits 1 =
+        ap (λ x. eqb x 1) known.b1.is ∙ bitk_eq_test known.if-rest-lt4.bits 1 in
+    let hb2_test : eqb known.b2.result 1 ≡ test_bit known.if-rest-lt4.bits 2 =
+        ap (λ x. eqb x 1) known.b2.is ∙ bitk_eq_test known.if-rest-lt4.bits 2 in
+    let hb3_test : eqb known.b3.result 1 ≡ test_bit known.if-rest-lt4.bits 3 =
+        ap (λ x. eqb x 1) known.b3.is ∙ bitk_eq_test known.if-rest-lt4.bits 3 in
+    elim known.if-rest-lt4.branch
+    [ inl w1 ↦
+        elim known.if-rest-lt4-2.branch
+        [ inl w2 ↦
+            -- Tail case: 1 ≤ rest < 4, b_next = b_end.
+            let hbits_eq : known.if-rest-lt4.bits
+                           ≡ bit_and raw (((1 * (2 ^ known.rest.result)) % (2 ^ 64)) - 1) =
+                w1.bits-is ∙ w1.bits.is in
+            let rest_cases : (known.rest.result ≡ 1) ⊎ ((known.rest.result ≡ 2) ⊎ (known.rest.result ≡ 3)) =
+                omega (known.rest.is, known.loop-b-test.is, w1.if-rest-lt4.is) in
+            elim rest_cases
+            [ inl r1 ↦
+                let hm : known.if-rest-lt4.bits ≡ bit_and raw 1 =
+                    hbits_eq ∙ ap (λ r. bit_and raw (((1 * (2 ^ r)) % (2 ^ 64)) - 1)) r1 in
+                let he0 : eqb known.b0.result 1 ≡ in_radius64 ax ay az (lane_f64 cx b) (lane_f64 cy b) (lane_f64 cz b) r2 =
+                    hb0_test ∙ ap (λ w. test_bit w 0) hm ∙ bit_mask_kept raw 1 0 (grind (digit_laws))
+                    ∙ lane_ok 0 omega
+                    ∙ ap (λ j. in_radius64 ax ay az (lane_f64 cx j) (lane_f64 cy j) (lane_f64 cz j) r2) (omega) in
+                let hz1 : known.b1.result ≡ 0 = grind (digit_laws, known.b1.is, hm) in
+                let hz2 : known.b2.result ≡ 0 = grind (digit_laws, known.b2.is, hm) in
+                let hz3 : known.b3.result ≡ 0 = grind (digit_laws, known.b3.is, hm) in
+                let hb0_le1 : known.b0.result ≤ 1 = grind (digit_laws, known.b0.is) in
+                let hstep : filter_hits ax ay az r2 cx cy cz bb (known.if-rest-lt4-2.b - bb)
+                            ≡ filter_hits ax ay az r2 cx cy cz bb (b - bb) ++ hit_slot ax ay az r2 cx cy cz b =
+                    opt_filter_hits_step ax ay az r2 cx cy cz bb b known.if-rest-lt4-2.b inv.0
+                      (omega (w2.b-is, known.rest.is, r1)) in
+                let htake : take known.push_hit_if-n_hits-4.result known.borrow-push_hit_if-4.new
+                            ≡ filter_hits ax ay az r2 cx cy cz bb (known.if-rest-lt4-2.b - bb) =
+                    hchain
+                    ∙ simp (he0, hz1, hz2, hz3, append-nil) refl
+                    ∙ sym hstep in
+                (omega (inv.0, w2.b-is, known.loop-b-test.is),
+                 omega w2.b-is,
+                 omega (hcount_sum, inv.2, hb0_le1, hz1, hz2, hz3, w2.b-is, known.rest.is, r1, inv.0),
+                 hlen, htake)
+            | inr r23 ↦
+                elim r23
+                [ inl r2eq ↦
+                    let hm : known.if-rest-lt4.bits ≡ bit_and raw 3 =
+                        hbits_eq ∙ ap (λ r. bit_and raw (((1 * (2 ^ r)) % (2 ^ 64)) - 1)) r2eq in
+                    let he0 : eqb known.b0.result 1 ≡ in_radius64 ax ay az (lane_f64 cx b) (lane_f64 cy b) (lane_f64 cz b) r2 =
+                        hb0_test ∙ ap (λ w. test_bit w 0) hm ∙ bit_mask_kept raw 3 0 (grind (digit_laws))
+                        ∙ lane_ok 0 omega
+                        ∙ ap (λ j. in_radius64 ax ay az (lane_f64 cx j) (lane_f64 cy j) (lane_f64 cz j) r2) (omega) in
+                    let he1 : eqb known.b1.result 1 ≡ in_radius64 ax ay az (lane_f64 cx (b + 1)) (lane_f64 cy (b + 1)) (lane_f64 cz (b + 1)) r2 =
+                        hb1_test ∙ ap (λ w. test_bit w 1) hm ∙ bit_mask_kept raw 3 1 (grind (digit_laws)) ∙ lane_ok 1 omega in
+                    let hz2 : known.b2.result ≡ 0 = grind (digit_laws, known.b2.is, hm) in
+                    let hz3 : known.b3.result ≡ 0 = grind (digit_laws, known.b3.is, hm) in
+                    let hb0_le1 : known.b0.result ≤ 1 = grind (digit_laws, known.b0.is) in
+                    let hb1_le1 : known.b1.result ≤ 1 = grind (digit_laws, known.b1.is) in
+                    let hstep : filter_hits ax ay az r2 cx cy cz bb (known.if-rest-lt4-2.b - bb)
+                                ≡ (filter_hits ax ay az r2 cx cy cz bb (b - bb) ++ hit_slot ax ay az r2 cx cy cz b)
+                                  ++ hit_slot ax ay az r2 cx cy cz (b + 1) =
+                        opt_filter_hits_step ax ay az r2 cx cy cz bb (b + 1) known.if-rest-lt4-2.b (omega inv.0)
+                          (omega (w2.b-is, known.rest.is, r2eq))
+                        ∙ ap (λ xs. xs ++ hit_slot ax ay az r2 cx cy cz (b + 1))
+                            (opt_filter_hits_step ax ay az r2 cx cy cz bb b (b + 1) inv.0 refl) in
+                    let htake : take known.push_hit_if-n_hits-4.result known.borrow-push_hit_if-4.new
+                                ≡ filter_hits ax ay az r2 cx cy cz bb (known.if-rest-lt4-2.b - bb) =
+                        hchain
+                        ∙ simp (he0, he1, hz2, hz3, append-nil) refl
+                        ∙ sym hstep in
+                    (omega (inv.0, w2.b-is, known.loop-b-test.is),
+                     omega w2.b-is,
+                     omega (hcount_sum, inv.2, hb0_le1, hb1_le1, hz2, hz3, w2.b-is, known.rest.is, r2eq, inv.0),
+                     hlen, htake)
+                | inr r3eq ↦
+                    let hm : known.if-rest-lt4.bits ≡ bit_and raw 7 =
+                        hbits_eq ∙ ap (λ r. bit_and raw (((1 * (2 ^ r)) % (2 ^ 64)) - 1)) r3eq in
+                    let he0 : eqb known.b0.result 1 ≡ in_radius64 ax ay az (lane_f64 cx b) (lane_f64 cy b) (lane_f64 cz b) r2 =
+                        hb0_test ∙ ap (λ w. test_bit w 0) hm ∙ bit_mask_kept raw 7 0 (grind (digit_laws))
+                        ∙ lane_ok 0 omega
+                        ∙ ap (λ j. in_radius64 ax ay az (lane_f64 cx j) (lane_f64 cy j) (lane_f64 cz j) r2) (omega) in
+                    let he1 : eqb known.b1.result 1 ≡ in_radius64 ax ay az (lane_f64 cx (b + 1)) (lane_f64 cy (b + 1)) (lane_f64 cz (b + 1)) r2 =
+                        hb1_test ∙ ap (λ w. test_bit w 1) hm ∙ bit_mask_kept raw 7 1 (grind (digit_laws)) ∙ lane_ok 1 omega in
+                    let he2 : eqb known.b2.result 1 ≡ in_radius64 ax ay az (lane_f64 cx (b + 2)) (lane_f64 cy (b + 2)) (lane_f64 cz (b + 2)) r2 =
+                        hb2_test ∙ ap (λ w. test_bit w 2) hm ∙ bit_mask_kept raw 7 2 (grind (digit_laws)) ∙ lane_ok 2 omega in
+                    let hz3 : known.b3.result ≡ 0 = grind (digit_laws, known.b3.is, hm) in
+                    let hb0_le1 : known.b0.result ≤ 1 = grind (digit_laws, known.b0.is) in
+                    let hb1_le1 : known.b1.result ≤ 1 = grind (digit_laws, known.b1.is) in
+                    let hb2_le1 : known.b2.result ≤ 1 = grind (digit_laws, known.b2.is) in
+                    let hstep : filter_hits ax ay az r2 cx cy cz bb (known.if-rest-lt4-2.b - bb)
+                                ≡ ((filter_hits ax ay az r2 cx cy cz bb (b - bb) ++ hit_slot ax ay az r2 cx cy cz b)
+                                   ++ hit_slot ax ay az r2 cx cy cz (b + 1))
+                                  ++ hit_slot ax ay az r2 cx cy cz (b + 2) =
+                        opt_filter_hits_step ax ay az r2 cx cy cz bb (b + 2) known.if-rest-lt4-2.b (omega inv.0)
+                          (omega (w2.b-is, known.rest.is, r3eq))
+                        ∙ ap (λ xs. xs ++ hit_slot ax ay az r2 cx cy cz (b + 2))
+                            (opt_filter_hits_step ax ay az r2 cx cy cz bb (b + 1) (b + 2) (omega inv.0) omega
+                             ∙ ap (λ xs. xs ++ hit_slot ax ay az r2 cx cy cz (b + 1))
+                                 (opt_filter_hits_step ax ay az r2 cx cy cz bb b (b + 1) inv.0 refl)) in
+                    let htake : take known.push_hit_if-n_hits-4.result known.borrow-push_hit_if-4.new
+                                ≡ filter_hits ax ay az r2 cx cy cz bb (known.if-rest-lt4-2.b - bb) =
+                        hchain
+                        ∙ simp (he0, he1, he2, hz3, append-nil) refl
+                        ∙ sym hstep in
+                    (omega (inv.0, w2.b-is, known.loop-b-test.is),
+                     omega w2.b-is,
+                     omega (hcount_sum, inv.2, hb0_le1, hb1_le1, hb2_le1, hz3, w2.b-is, known.rest.is, r3eq, inv.0),
+                     hlen, htake)
+                ]
+            ]
+        | inr w2 ↦ absurd (omega (w1.if-rest-lt4.is, w2.if-rest-lt4-2.is))
+        ]
+    | inr w1 ↦
+        elim known.if-rest-lt4-2.branch
+        [ inl w2 ↦ absurd (omega (w1.if-rest-lt4.is, w2.if-rest-lt4-2.is))
+        | inr w2 ↦
+            -- Full 4-lane case: rest >= 4, bits = raw_bits, b_next = b + 4.
+            let he0 : eqb known.b0.result 1 ≡ in_radius64 ax ay az (lane_f64 cx b) (lane_f64 cy b) (lane_f64 cz b) r2 =
+                hb0_test ∙ ap (λ w. test_bit w 0) w1.bits-is ∙ lane_ok 0 omega
+                ∙ ap (λ j. in_radius64 ax ay az (lane_f64 cx j) (lane_f64 cy j) (lane_f64 cz j) r2) (omega) in
+            let he1 : eqb known.b1.result 1 ≡ in_radius64 ax ay az (lane_f64 cx (b + 1)) (lane_f64 cy (b + 1)) (lane_f64 cz (b + 1)) r2 =
+                hb1_test ∙ ap (λ w. test_bit w 1) w1.bits-is ∙ lane_ok 1 omega in
+            let he2 : eqb known.b2.result 1 ≡ in_radius64 ax ay az (lane_f64 cx (b + 2)) (lane_f64 cy (b + 2)) (lane_f64 cz (b + 2)) r2 =
+                hb2_test ∙ ap (λ w. test_bit w 2) w1.bits-is ∙ lane_ok 2 omega in
+            let he3 : eqb known.b3.result 1 ≡ in_radius64 ax ay az (lane_f64 cx (b + 3)) (lane_f64 cy (b + 3)) (lane_f64 cz (b + 3)) r2 =
+                hb3_test ∙ ap (λ w. test_bit w 3) w1.bits-is ∙ lane_ok 3 omega in
+            let hb0_le1 : known.b0.result ≤ 1 = grind (digit_laws, known.b0.is) in
+            let hb1_le1 : known.b1.result ≤ 1 = grind (digit_laws, known.b1.is) in
+            let hb2_le1 : known.b2.result ≤ 1 = grind (digit_laws, known.b2.is) in
+            let hb3_le1 : known.b3.result ≤ 1 = grind (digit_laws, known.b3.is) in
+            let hstep : filter_hits ax ay az r2 cx cy cz bb (known.if-rest-lt4-2.b - bb)
+                        ≡ (((filter_hits ax ay az r2 cx cy cz bb (b - bb) ++ hit_slot ax ay az r2 cx cy cz b)
+                            ++ hit_slot ax ay az r2 cx cy cz (b + 1))
+                           ++ hit_slot ax ay az r2 cx cy cz (b + 2))
+                          ++ hit_slot ax ay az r2 cx cy cz (b + 3) =
+                opt_filter_hits_step ax ay az r2 cx cy cz bb (b + 3) known.if-rest-lt4-2.b (omega inv.0)
+                  (omega (w2.b-is, w2.b.is))
+                ∙ ap (λ xs. xs ++ hit_slot ax ay az r2 cx cy cz (b + 3))
+                    (opt_filter_hits_step ax ay az r2 cx cy cz bb (b + 2) (b + 3) (omega inv.0) omega
+                     ∙ ap (λ xs. xs ++ hit_slot ax ay az r2 cx cy cz (b + 2))
+                         (opt_filter_hits_step ax ay az r2 cx cy cz bb (b + 1) (b + 2) (omega inv.0) omega
+                          ∙ ap (λ xs. xs ++ hit_slot ax ay az r2 cx cy cz (b + 1))
+                              (opt_filter_hits_step ax ay az r2 cx cy cz bb b (b + 1) inv.0 refl))) in
+            let htake : take known.push_hit_if-n_hits-4.result known.borrow-push_hit_if-4.new
+                        ≡ filter_hits ax ay az r2 cx cy cz bb (known.if-rest-lt4-2.b - bb) =
+                hchain
+                ∙ rw (he0, he1, he2, he3) refl
+                ∙ sym hstep in
+            (omega (inv.0, w2.b-is, w2.b.is),
+             omega (w2.b-is, w2.b.is, known.rest.is, w1.if-rest-lt4.is),
+             omega (hcount_sum, inv.2, hb0_le1, hb1_le1, hb2_le1, hb3_le1, w2.b-is, w2.b.is, inv.0),
+             hlen, htake)
+        ]
+    ]

@@ -1,0 +1,127 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Proved scalar binary64 3D squared-distance and cell-candidate filter kernels
+//! modeling `CompactNSearch::NeighborhoodSearch::query()` (Regime B, exact non-FMA).
+
+use dsp_core::{add64, mul64, sub64};
+
+ghost { from RattleIeee.Float use canonicalize };
+ghost { from Rattle.dsp_core.specs.Lanes use clane_f64, lane_f64 };
+
+/// Scalar binary64 3D squared Euclidean distance, exact non-FMA order.
+#[inline(always)]
+pub fn sqdist3_scalar(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64
+    ensures { canonicalize result ≡ specs.sqdist3_64 ax ay az bx by bz }
+{
+    let dx = sub64(ax, bx);
+    let dy = sub64(ay, by);
+    let dz = sub64(az, bz);
+    let x2 = mul64(dx, dx);
+    let y2 = mul64(dy, dy);
+    let z2 = mul64(dz, dz);
+    add64(add64(x2, y2), z2)
+}
+
+/// Scalar batch 3D squared distance over `n` candidates in SoA arrays `cx, cy, cz`.
+#[inline(never)]
+pub fn sqdist3_batch_scalar(
+    ax: f64,
+    ay: f64,
+    az: f64,
+    cx: &[f64],
+    cy: &[f64],
+    cz: &[f64],
+    n: usize,
+    out: &mut [f64],
+)
+    requires {
+        (n ≤ length cx.now)
+        × (n ≤ length cy.now)
+        × (n ≤ length cz.now)
+        × (n ≤ length out.old)
+    }
+    ensures len { length out.new ≡ length out.old }
+    ensures vals {
+        (k : ℕ) → k < n →
+            clane_f64 out.new k
+            ≡ specs.sqdist3_64 ax ay az (lane_f64 cx.now k) (lane_f64 cy.now k) (lane_f64 cz.now k)
+    }
+    ensures rest {
+        (k : ℕ) → n ≤ k → lane_f64 out.new k ≡ lane_f64 out.old k
+    }
+{
+    let mut i: usize = 0;
+    while i < n {
+        out[i] = sqdist3_scalar(ax, ay, az, cx[i], cy[i], cz[i]);
+        i += 1;
+    }
+}
+
+/// Scalar branchless cell-candidate neighbor filter matching `CompactNSearch.cpp:670-682`.
+/// Writes every slot `b` in `[b_begin, b_end)` with `sqdist3(a, b) < r2` into `hits[0..result]`
+/// in ascending order.
+#[inline(never)]
+pub fn filter_cell_scalar(
+    ax: f64,
+    ay: f64,
+    az: f64,
+    r2: f64,
+    cx: &[f64],
+    cy: &[f64],
+    cz: &[f64],
+    b_begin: usize,
+    b_end: usize,
+    hits: &mut [u32],
+) -> usize
+    requires {
+        (b_begin ≤ b_end)
+        × (b_end ≤ 4294967295)
+        × (b_end ≤ length cx.now)
+        × (b_end ≤ length cy.now)
+        × (b_end ≤ length cz.now)
+        × (b_end - b_begin ≤ length hits.old)
+    }
+    ensures len { length hits.new ≡ length hits.old }
+    ensures count { result ≤ b_end - b_begin }
+    ensures exact {
+        take result hits.new
+        ≡ specs.filter_hits ax ay az r2 cx.now cy.now cz.now b_begin (b_end - b_begin)
+    }
+{
+    let mut n_hits: usize = 0;
+    let mut b: usize = b_begin;
+    while b < b_end {
+        let l2 = sqdist3_scalar(ax, ay, az, cx[b], cy[b], cz[b]);
+        hits[n_hits] = b as u32;
+        if l2 < r2 {
+            n_hits += 1;
+        }
+        b += 1;
+    }
+    n_hits
+}
+
+#[test]
+fn test_sqdist3_and_filter_scalar() {
+    let d = sqdist3_scalar(1.0, 2.0, 3.0, 4.0, 6.0, 3.0);
+    assert!(d == 25.0);
+
+    let cx = [0.0, 1.0, 2.0, 0.5, 3.0];
+    let cy = [0.0, 0.0, 0.0, 0.5, 0.0];
+    let cz = [0.0, 0.0, 0.0, 0.0, 0.0];
+    let mut out = [0.0; 5];
+    sqdist3_batch_scalar(0.0, 0.0, 0.0, &cx, &cy, &cz, 5, &mut out);
+    assert!(out[0] == 0.0);
+    assert!(out[1] == 1.0);
+    assert!(out[2] == 4.0);
+    assert!(out[3] == 0.5);
+    assert!(out[4] == 9.0);
+
+    let mut hits = [0u32; 5];
+    // r2 = 1.0 -> strict `<` includes slots 0 (d2=0.0) and 3 (d2=0.5), excludes slot 1 (d2=1.0).
+    let n_hits = filter_cell_scalar(0.0, 0.0, 0.0, 1.0, &cx, &cy, &cz, 0, 5, &mut hits);
+    assert!(n_hits == 2);
+    assert!(hits[0] == 0);
+    assert!(hits[1] == 3);
+}

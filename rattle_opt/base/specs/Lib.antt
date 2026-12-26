@@ -1,0 +1,38 @@
+-- Exact IEEE-754 binary64 3D squared distance and neighbor-filter specs (Regime B, 0 ULP).
+-- Matches CompactNSearch::NeighborhoodSearch::query() non-FMA evaluation order:
+--   dx = ax - bx; dy = ay - by; dz = az - bz;
+--   l2 = ((dx * dx) + (dy * dy)) + (dz * dz);
+--   hit = (l2 < r2)
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.dsp_core.specs.Lanes use lane_f64
+from RattleIeee.Arithmetic use add, mul, sub
+from RattleIeee.Compare use lt
+from RattleIeee.Float use Float, binary64
+from std.Bool use Bool, cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- Non-FMA 3D squared Euclidean distance in binary64 (5 IEEE-754 roundings).
+abbrev pub sqdist3_64 : Float → Float → Float → Float → Float → Float → Float
+sqdist3_64 ax ay az bx by bz =
+    let dx = sub binary64 ax bx in
+    let dy = sub binary64 ay by in
+    let dz = sub binary64 az bz in
+    add binary64 (add binary64 (mul binary64 dx dx) (mul binary64 dy dy)) (mul binary64 dz dz)
+
+-- Strict ordered less-than cutoff predicate `l2 < r2` (false on NaN).
+abbrev pub in_radius64 : Float → Float → Float → Float → Float → Float → Float → Bool
+in_radius64 ax ay az bx by bz r2 = lt (sqdist3_64 ax ay az bx by bz) r2
+
+-- Singleton hit list `[ b ]` if slot `b` is strictly within radius, else `[]`.
+abbrev pub hit_slot :
+    Float → Float → Float → Float → List Float → List Float → List Float → ℕ → List ℕ
+hit_slot ax ay az r2 cx cy cz b =
+    cond (in_radius64 ax ay az (lane_f64 cx b) (lane_f64 cy b) (lane_f64 cz b) r2) [ b ] []
+
+-- Exact ordered list of hit slots in `[b_begin, b_begin + count)`.
+abbrev pub filter_hits :
+    Float → Float → Float → Float → List Float → List Float → List Float → ℕ → ℕ → List ℕ
+filter_hits _ _ _ _ _ _ _ _ zero = []
+filter_hits ax ay az r2 cx cy cz b_begin (suc k) =
+    filter_hits ax ay az r2 cx cy cz b_begin k ++ hit_slot ax ay az r2 cx cy cz (b_begin + k)

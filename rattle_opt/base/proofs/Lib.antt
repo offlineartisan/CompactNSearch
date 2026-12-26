@@ -1,0 +1,139 @@
+from RattleGenerated.Prelude use ThisTarget, inl, inr, ◌≢◌
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.compactnsearch_base.crate.needs use filter_cell_scalar-loop-b-preserved-goal
+from Rattle.compactnsearch_base.specs use filter_hits, hit_slot, in_radius64, sqdist3_64
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same, at_take, take_next
+from Rattle.dsp_core.specs.Lanes use clane_f64, lane_f64
+from Rattle.dsp_core.specs.Lemmas.Canon use canon, lt_canon_l
+from Rattle.dsp_core.specs.Lemmas.SimdLanes64 use elem_lane_f64
+from RattleIeee.Compare use lt
+from RattleIeee.Float use Float, canonical_nan, canonicalize
+from native.List use elements, get_elem?, get_or, length, lengths, set, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Updating index `n` does not alter `take n xs`.
+pub take_set_at : {A : Type 0} (xs : List A) (n : ℕ) (v : A) → take n (set xs n v) ≡ take n xs
+take_set_at [] _ _ = refl
+take_set_at (_ ∷ _) zero _ = refl
+take_set_at (x ∷ xs) (suc n) v = ap (λ ys. x ∷ ys) (take_set_at xs n v)
+
+-- Setting index `n < length xs` and taking `n + 1` appends `[v]` to `take n xs`.
+pub take_suc_set_at :
+    {A : Type 0} (xs : List A) (n : ℕ) (v : A) → n < length xs
+    → take (suc n) (set xs n v) ≡ take n xs ++ [ v ]
+take_suc_set_at [] _ _ lt = grind lt
+take_suc_set_at (_ ∷ _) zero _ _ = refl
+take_suc_set_at (x ∷ xs) (suc n) v lt = ap (λ ys. x ∷ ys) (take_suc_set_at xs n v (grind lt))
+
+-- Writing `set xs i v` at `k == i` updates `lane_f64`, and at `k != i` preserves `lane_f64`.
+pub lane_f64_set_same :
+    (xs : List Float) (i : ℕ) (v : Float) → i < length xs → lane_f64 (set xs i v) i ≡ v
+lane_f64_set_same xs i v lt = grind (elements, lt)
+
+pub lane_f64_set_other :
+    (xs : List Float) (i k : ℕ) (v : Float) → i < length xs → k ≢ i → lane_f64 (set xs i v) k ≡ lane_f64 xs k
+lane_f64_set_other xs i k v lt ne = grind (elements, lt, ne)
+
+pub ruleset default_tactic =
+    ( auto, with_elements, canon, elem_lane_f64
+    , take_set_at, take_suc_set_at, lane_f64_set_same, lane_f64_set_other
+    , append-nil, append_assoc )
+
+-- Step lemma for `filter_hits`: advancing `b` by 1 appends `hit_slot ... b`.
+filter_hits_step :
+    (ax ay az r2 : Float) (cx cy cz : List Float) (b_begin b b1 : ℕ)
+    → b_begin ≤ b → b1 ≡ b + 1
+    → filter_hits ax ay az r2 cx cy cz b_begin (b1 - b_begin)
+      ≡ filter_hits ax ay az r2 cx cy cz b_begin (b - b_begin)
+        ++ hit_slot ax ay az r2 cx cy cz b
+filter_hits_step ax ay az r2 cx cy cz b_begin b b1 le eq =
+    let step_eq : b1 - b_begin ≡ suc (b - b_begin) = omega in
+    let idx_eq : b_begin + (b - b_begin) ≡ b = omega in
+    ap (filter_hits ax ay az r2 cx cy cz b_begin) step_eq
+    ∙ ap (λ j. filter_hits ax ay az r2 cx cy cz b_begin (b - b_begin) ++ hit_slot ax ay az r2 cx cy cz j) idx_eq
+
+pub filter_cell_scalar-loop-b-preserved {𝓁} : filter_cell_scalar-loop-b-preserved-goal {𝓁}
+filter_cell_scalar-loop-b-preserved known =
+    let inv = known.loop-b.invariant in
+    let hbx : known.element-cx.value ≡ lane_f64 known.args.cx.now known.loop-b.b =
+        elem_lane_f64 known.args.cx.now known.loop-b.b known.loop-b.b known.element-cx.value refl known.element-cx.is in
+    let hby : known.element-cy.value ≡ lane_f64 known.args.cy.now known.loop-b.b =
+        elem_lane_f64 known.args.cy.now known.loop-b.b known.loop-b.b known.element-cy.value refl known.element-cy.is in
+    let hbz : known.element-cz.value ≡ lane_f64 known.args.cz.now known.loop-b.b =
+        elem_lane_f64 known.args.cz.now known.loop-b.b known.loop-b.b known.element-cz.value refl known.element-cz.is in
+    let hl2 : canonicalize known.sqdist3_scalar-l2.result
+              ≡ sqdist3_64 known.args.ax known.args.ay known.args.az
+                  (lane_f64 known.args.cx.now known.loop-b.b)
+                  (lane_f64 known.args.cy.now known.loop-b.b)
+                  (lane_f64 known.args.cz.now known.loop-b.b) =
+        known.sqdist3_scalar-l2.ensures.value
+        ∙ ap (λ x. sqdist3_64 known.args.ax known.args.ay known.args.az x known.element-cy.value known.element-cz.value) hbx
+        ∙ ap (λ y. sqdist3_64 known.args.ax known.args.ay known.args.az (lane_f64 known.args.cx.now known.loop-b.b) y known.element-cz.value) hby
+        ∙ ap (λ z. sqdist3_64 known.args.ax known.args.ay known.args.az (lane_f64 known.args.cx.now known.loop-b.b) (lane_f64 known.args.cy.now known.loop-b.b) z) hbz in
+    let hcmp : lt known.sqdist3_scalar-l2.result known.args.r2
+               ≡ in_radius64 known.args.ax known.args.ay known.args.az
+                   (lane_f64 known.args.cx.now known.loop-b.b)
+                   (lane_f64 known.args.cy.now known.loop-b.b)
+                   (lane_f64 known.args.cz.now known.loop-b.b)
+                   known.args.r2 =
+        sym (lt_canon_l known.sqdist3_scalar-l2.result known.args.r2)
+        ∙ ap (λ d. lt d known.args.r2) hl2 in
+    let hstep = filter_hits_step known.args.ax known.args.ay known.args.az known.args.r2
+                  known.args.cx.now known.args.cy.now known.args.cz.now
+                  known.args.b_begin known.loop-b.b known.b.result inv.0 known.b.is in
+    let hlen : length (set known.loop-b.hits known.loop-b.n_hits known.loop-b.b) ≡ length known.args.hits.old =
+        grind (lengths, inv.3) in
+    let hn_lt : known.loop-b.n_hits < length known.loop-b.hits =
+        omega (inv.2, inv.3, known.loop-b-test.is, known.requires.5) in
+    elim known.if-l2-r2.branch
+    [ inl way ↦
+        let htrue : in_radius64 known.args.ax known.args.ay known.args.az
+                      (lane_f64 known.args.cx.now known.loop-b.b)
+                      (lane_f64 known.args.cy.now known.loop-b.b)
+                      (lane_f64 known.args.cz.now known.loop-b.b)
+                      known.args.r2 ≡ true =
+            sym hcmp ∙ way.if-l2-r2.is in
+        let hsuc : known.if-l2-r2.n_hits ≡ suc known.loop-b.n_hits =
+            omega (way.n_hits-is, way.n_hits.is) in
+        let htake : take known.if-l2-r2.n_hits (set known.loop-b.hits known.loop-b.n_hits known.loop-b.b)
+                    ≡ filter_hits known.args.ax known.args.ay known.args.az known.args.r2
+                        known.args.cx.now known.args.cy.now known.args.cz.now
+                        known.args.b_begin (known.b.result - known.args.b_begin) =
+            ap (λ k. take k (set known.loop-b.hits known.loop-b.n_hits known.loop-b.b)) hsuc
+            ∙ take_suc_set_at known.loop-b.hits known.loop-b.n_hits known.loop-b.b hn_lt
+            ∙ ap (λ xs. xs ++ [ known.loop-b.b ]) inv.4
+            ∙ ap (λ flg. filter_hits known.args.ax known.args.ay known.args.az known.args.r2
+                           known.args.cx.now known.args.cy.now known.args.cz.now
+                           known.args.b_begin (known.loop-b.b - known.args.b_begin)
+                         ++ cond flg [ known.loop-b.b ] []) (sym htrue)
+            ∙ sym hstep in
+        (omega (inv.0, known.b.is), omega (known.loop-b-test.is, known.b.is),
+         omega (inv.2, way.n_hits-is, way.n_hits.is, known.b.is, inv.0), hlen, htake)
+    | inr way ↦
+        let hfalse : in_radius64 known.args.ax known.args.ay known.args.az
+                       (lane_f64 known.args.cx.now known.loop-b.b)
+                       (lane_f64 known.args.cy.now known.loop-b.b)
+                       (lane_f64 known.args.cz.now known.loop-b.b)
+                       known.args.r2 ≡ false =
+            sym hcmp ∙ way.if-l2-r2.is in
+        let htake : take known.if-l2-r2.n_hits (set known.loop-b.hits known.loop-b.n_hits known.loop-b.b)
+                    ≡ filter_hits known.args.ax known.args.ay known.args.az known.args.r2
+                        known.args.cx.now known.args.cy.now known.args.cz.now
+                        known.args.b_begin (known.b.result - known.args.b_begin) =
+            ap (λ k. take k (set known.loop-b.hits known.loop-b.n_hits known.loop-b.b)) way.n_hits-is
+            ∙ take_set_at known.loop-b.hits known.loop-b.n_hits known.loop-b.b
+            ∙ inv.4
+            ∙ sym (append-nil _)
+            ∙ ap (λ flg. filter_hits known.args.ax known.args.ay known.args.az known.args.r2
+                           known.args.cx.now known.args.cy.now known.args.cz.now
+                           known.args.b_begin (known.loop-b.b - known.args.b_begin)
+                         ++ cond flg [ known.loop-b.b ] []) (sym hfalse)
+            ∙ sym hstep in
+        (omega (inv.0, known.b.is), omega (known.loop-b-test.is, known.b.is),
+         omega (inv.2, way.n_hits-is, known.b.is, inv.0), hlen, htake)
+    ]

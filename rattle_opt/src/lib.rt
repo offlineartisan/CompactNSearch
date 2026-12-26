@@ -1,0 +1,101 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge for proved `compactnsearch_base` (scalar binary64) and
+//! `compactnsearch_opt` (4-lane AVX2 `f64x4`) neighbor squared-distance & filter kernels.
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compactnsearch_rattle_sqdist3_batch_base(
+    ax: f64,
+    ay: f64,
+    az: f64,
+    cx: &[f64],
+    cy: &[f64],
+    cz: &[f64],
+    n: usize,
+    out: &mut [f64],
+)
+    requires {
+        (n ≤ length cx.now)
+        × (n ≤ length cy.now)
+        × (n ≤ length cz.now)
+        × (n ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    compactnsearch_base::sqdist3_batch_scalar(ax, ay, az, cx, cy, cz, n, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compactnsearch_rattle_sqdist3_batch_opt(
+    ax: f64,
+    ay: f64,
+    az: f64,
+    cx: &[f64],
+    cy: &[f64],
+    cz: &[f64],
+    n: usize,
+    out: &mut [f64],
+)
+    requires {
+        (n ≤ length cx.now)
+        × (n ≤ length cy.now)
+        × (n ≤ length cz.now)
+        × (n ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    compactnsearch_opt::sqdist3_batch_opt(ax, ay, az, cx, cy, cz, n, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compactnsearch_rattle_filter_cell_base(
+    ax: f64,
+    ay: f64,
+    az: f64,
+    r2: f64,
+    cx: &[f64],
+    cy: &[f64],
+    cz: &[f64],
+    b_begin: usize,
+    b_end: usize,
+    hits: &mut [u32],
+) -> usize
+    requires {
+        (b_begin ≤ b_end)
+        × (b_end ≤ 4294967295)
+        × (b_end ≤ length cx.now)
+        × (b_end ≤ length cy.now)
+        × (b_end ≤ length cz.now)
+        × (b_end - b_begin ≤ length hits.old)
+    }
+    ensures { (length hits.new ≡ length hits.old) × (result ≤ b_end - b_begin) }
+{
+    compactnsearch_base::filter_cell_scalar(ax, ay, az, r2, cx, cy, cz, b_begin, b_end, hits)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compactnsearch_rattle_filter_cell_opt(
+    ax: f64,
+    ay: f64,
+    az: f64,
+    r2: f64,
+    cx: &[f64],
+    cy: &[f64],
+    cz: &[f64],
+    b_begin: usize,
+    b_end: usize,
+    hits: &mut [u32],
+) -> usize
+    requires {
+        (b_begin ≤ b_end)
+        × (b_end + 4 ≤ 4294967295)
+        × (b_end + 4 ≤ length cx.now)
+        × (b_end + 4 ≤ length cy.now)
+        × (b_end + 4 ≤ length cz.now)
+        × ((b_end - b_begin) + 4 ≤ length hits.old)
+    }
+    ensures { (length hits.new ≡ length hits.old) × (result ≤ b_end - b_begin) }
+{
+    compactnsearch_opt::filter_cell_opt(ax, ay, az, r2, cx, cy, cz, b_begin, b_end, hits)
+}

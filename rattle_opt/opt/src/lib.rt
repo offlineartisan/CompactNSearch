@@ -1,0 +1,200 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Proved 4-lane AVX2 `f64x4` binary64 3D squared-distance and branchless neighbor-filter
+//! kernels, proved bit-exact (`0 ULP`) equivalent to `compactnsearch_base` (Regime B).
+
+use compactnsearch_base::sqdist3_scalar;
+use core::simd::prelude::*;
+use dsp_core::{load_f64x4, store_f64x4};
+
+/// 4-lane binary64 3D squared Euclidean distance, exact non-FMA order (`0 ULP` vs scalar).
+#[inline(always)]
+pub fn sqdist3_f64x4(
+    ax: f64x4,
+    ay: f64x4,
+    az: f64x4,
+    bx: f64x4,
+    by: f64x4,
+    bz: f64x4,
+) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+            ≡ specs.sqdist3_64
+                (specs.lane_f64 ax l) (specs.lane_f64 ay l) (specs.lane_f64 az l)
+                (specs.lane_f64 bx l) (specs.lane_f64 by l) (specs.lane_f64 bz l)
+    }
+{
+    let dx = ax - bx;
+    let dy = ay - by;
+    let dz = az - bz;
+    let x2 = dx * dx;
+    let y2 = dy * dy;
+    let z2 = dz * dz;
+    (x2 + y2) + z2
+}
+
+/// 4-lane AVX2 `f64x4` batch 3D squared distance using `dsp_core::{load_f64x4, store_f64x4}`
+/// with scalar tail. Proved bit-exact (`0 ULP`) equivalent to `sqdist3_batch_scalar`.
+#[inline(never)]
+pub fn sqdist3_batch_opt(
+    ax: f64,
+    ay: f64,
+    az: f64,
+    cx: &[f64],
+    cy: &[f64],
+    cz: &[f64],
+    n: usize,
+    out: &mut [f64],
+)
+    requires {
+        (n ≤ length cx.now)
+        × (n ≤ length cy.now)
+        × (n ≤ length cz.now)
+        × (n ≤ length out.old)
+    }
+    ensures len { length out.new ≡ length out.old }
+    ensures vals {
+        (k : ℕ) → k < n →
+            specs.clane_f64 out.new k
+            ≡ specs.sqdist3_64 ax ay az
+                (specs.lane_f64 cx.now k) (specs.lane_f64 cy.now k) (specs.lane_f64 cz.now k)
+    }
+    ensures rest {
+        (k : ℕ) → n ≤ k → specs.lane_f64 out.new k ≡ specs.lane_f64 out.old k
+    }
+{
+    let vax = f64x4::splat(ax);
+    let vay = f64x4::splat(ay);
+    let vaz = f64x4::splat(az);
+    let mut i: usize = 0;
+    'simd: while i + 4 <= n {
+        let bx = load_f64x4(cx, i);
+        let by = load_f64x4(cy, i);
+        let bz = load_f64x4(cz, i);
+        let d2 = sqdist3_f64x4(vax, vay, vaz, bx, by, bz);
+        store_f64x4(out, i, d2);
+        i += 4;
+    }
+    'tail: while i < n {
+        out[i] = sqdist3_scalar(ax, ay, az, cx[i], cy[i], cz[i]);
+        i += 1;
+    }
+}
+
+/// Branchless single-lane hit write: unconditionally writes `slot` at `hits[n_hits]`
+/// and advances `n_hits` by `bit` (`0` or `1`).
+#[inline(always)]
+fn push_hit_if(hits: &mut [u32], n_hits: usize, slot: u32, bit: u64) -> usize
+    requires { (n_hits < length hits.old) × (bit ≤ 1) }
+    ensures len { length hits.new ≡ length hits.old }
+    ensures count { result ≡ n_hits + bit }
+    ensures prefix {
+        take result hits.new ≡ take n_hits hits.old ++ cond (eqb bit 1) [ slot ] []
+    }
+{
+    hits[n_hits] = slot;
+    n_hits + (bit as usize)
+}
+
+/// 4-lane AVX2 `f64x4` padded-SoA neighbor-candidate filter with masked tail and
+/// branchless hit compaction. Proved bit-exact equivalent to `filter_cell_scalar`.
+#[inline(never)]
+pub fn filter_cell_opt(
+    ax: f64,
+    ay: f64,
+    az: f64,
+    r2: f64,
+    cx: &[f64],
+    cy: &[f64],
+    cz: &[f64],
+    b_begin: usize,
+    b_end: usize,
+    hits: &mut [u32],
+) -> usize
+    requires {
+        (b_begin ≤ b_end)
+        × (b_end + 4 ≤ 4294967295)
+        × (b_end + 4 ≤ length cx.now)
+        × (b_end + 4 ≤ length cy.now)
+        × (b_end + 4 ≤ length cz.now)
+        × ((b_end - b_begin) + 4 ≤ length hits.old)
+    }
+    ensures len { length hits.new ≡ length hits.old }
+    ensures count { result ≤ b_end - b_begin }
+    ensures exact {
+        take result hits.new
+        ≡ specs.filter_hits ax ay az r2 cx.now cy.now cz.now b_begin (b_end - b_begin)
+    }
+{
+    let vax = f64x4::splat(ax);
+    let vay = f64x4::splat(ay);
+    let vaz = f64x4::splat(az);
+    let vr2 = f64x4::splat(r2);
+
+    let mut n_hits: usize = 0;
+    let mut b: usize = b_begin;
+    while b < b_end {
+        let bx = load_f64x4(cx, b);
+        let by = load_f64x4(cy, b);
+        let bz = load_f64x4(cz, b);
+        let l2 = sqdist3_f64x4(vax, vay, vaz, bx, by, bz);
+        let raw_bits: u64 = l2.simd_lt(vr2).to_bitmask();
+        let rest: usize = b_end - b;
+        let bits: u64 = if rest < 4 {
+            raw_bits & ((1u64 << rest) - 1)
+        } else {
+            raw_bits
+        };
+
+        let b0 = bits & 1;
+        let b1 = (bits >> 1) & 1;
+        let b2 = (bits >> 2) & 1;
+        let b3 = (bits >> 3) & 1;
+
+        n_hits = push_hit_if(hits, n_hits, b as u32, b0);
+        n_hits = push_hit_if(hits, n_hits, (b + 1) as u32, b1);
+        n_hits = push_hit_if(hits, n_hits, (b + 2) as u32, b2);
+        n_hits = push_hit_if(hits, n_hits, (b + 3) as u32, b3);
+
+        if rest < 4 {
+            b = b_end;
+        } else {
+            b += 4;
+        }
+    }
+    n_hits
+}
+
+#[test]
+fn test_sqdist3_and_filter_opt_matches_scalar()
+    panics_only_if { ⊤ }
+{
+    // 7 points + 4 padding zeros (tests full 4-lane chunk + remainder 3 + exact boundary)
+    let cx = [0.0, 1.0, 0.5, 2.0, -0.5, 0.0, 0.9999999999999999, 0.0, 0.0, 0.0, 0.0];
+    let cy = [0.0, 0.0, 0.5, 0.0,  0.5, 1.0, 0.0,                0.0, 0.0, 0.0, 0.0];
+    let cz = [0.0, 0.0, 0.0, 0.0,  0.0, 0.0, 0.0,                0.0, 0.0, 0.0, 0.0];
+    let mut out_s = [0.0; 7];
+    let mut out_o = [0.0; 7];
+    compactnsearch_base::sqdist3_batch_scalar(0.0, 0.0, 0.0, &cx, &cy, &cz, 7, &mut out_s);
+    sqdist3_batch_opt(0.0, 0.0, 0.0, &cx, &cy, &cz, 7, &mut out_o);
+    assert!(out_s[0] == out_o[0]);
+    assert!(out_s[1] == out_o[1]);
+    assert!(out_s[2] == out_o[2]);
+    assert!(out_s[3] == out_o[3]);
+    assert!(out_s[4] == out_o[4]);
+    assert!(out_s[5] == out_o[5]);
+    assert!(out_s[6] == out_o[6]);
+
+    let mut hits_s = [0u32; 12];
+    let mut hits_o = [0u32; 12];
+    let ns = compactnsearch_base::filter_cell_scalar(0.0, 0.0, 0.0, 1.0, &cx, &cy, &cz, 0, 7, &mut hits_s);
+    let no = filter_cell_opt(0.0, 0.0, 0.0, 1.0, &cx, &cy, &cz, 0, 7, &mut hits_o);
+    assert!(ns == 4);
+    assert!(no == 4);
+    assert!(hits_s[0] == hits_o[0]);
+    assert!(hits_s[1] == hits_o[1]);
+    assert!(hits_s[2] == hits_o[2]);
+    assert!(hits_s[3] == hits_o[3]);
+}
