@@ -16,9 +16,9 @@ cd "$REPO_ROOT"
 echo "=== 1. Rattle proof tests & shared bridge build ==="
 (
     cd "$RATTLE_OPT"
-    bazel test --disk_cache="$CACHE" --nocache_test_results \
+    bazel test --override_module=rattle="${RATTLE_DSP:-$HOME/rattle}/rattle" --override_module=rattle_dsp_proofs="${RATTLE_DSP:-$HOME/rattle}/proofs" --disk_cache="$CACHE" --nocache_test_results \
         @rattle_dsp_proofs//dsp_core:dsp_core_test //base/... //opt/...
-    bazel build --disk_cache="$CACHE" //:compactnsearch_bridge //:libcompactnsearch_rattle.so
+    bazel build --override_module=rattle="${RATTLE_DSP:-$HOME/rattle}/rattle" --override_module=rattle_dsp_proofs="${RATTLE_DSP:-$HOME/rattle}/proofs" --disk_cache="$CACHE" //:compactnsearch_bridge //:libcompactnsearch_rattle.so
 )
 cp -f "$RATTLE_OPT/bazel-bin/libcompactnsearch_rattle.so" "$WORK/"
 
@@ -30,7 +30,7 @@ if grep -rnE '(^|\s)(axiom\b|proved\s*=\s*False|unproved\b|assume\b)' \
 fi
 echo "OK: 0 axioms / 0 unproved"
 
-DUP_OUT="$(python3 /home/offlineartisan/rattle/docs/dsp/tools/dup_scan.py --min 2 --extra "$RATTLE_OPT")"
+DUP_OUT="$(python3 ${RATTLE_DSP:-$HOME/rattle}/docs/dsp/tools/dup_scan.py --min 2 --extra "$RATTLE_OPT")"
 if echo "$DUP_OUT" | grep -q "DUPLICATE OF dsp_core"; then
     echo "$DUP_OUT"
     echo "FAIL: dsp_core duplicate detected"
