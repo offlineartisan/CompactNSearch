@@ -1,0 +1,1 @@
+Speed up double-precision NeighborhoodSearch::query with padded SoA and AVX2
