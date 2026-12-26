@@ -10,12 +10,27 @@
 #include <algorithm>
 #include <functional>
 
-// Optional AVX2 version of the distance test in query() (CMake option USE_AVX2).
-// It is only available in single precision: there, 8 candidates are tested per
-// instruction, which makes the query about 1.45x faster than the scalar loop.
-#if defined(USE_AVX2) && !defined(USE_DOUBLE)
+// SIMD distance test in query():
+// - Single precision: enabled via CMake option USE_AVX2 (CNS_AVX2_FLOAT, 8 candidates/iter).
+// - Double precision: uses compile-time AVX2 when USE_AVX2 is enabled (CNS_AVX2_DOUBLE,
+//   4 candidates/iter), and runtime-dispatched AVX2 on x86-64 GCC/Clang when USE_AVX2 is
+//   OFF (CNS_AVX2_DOUBLE_RUNTIME). When AVX2 is active, positions are stored in a padded
+//   structure-of-arrays layout; otherwise, the original AoS scalar layout and loop are used
+//   unchanged.
+#if defined(USE_DOUBLE)
+#if defined(USE_AVX2)
+#define CNS_AVX2_DOUBLE
+#include <immintrin.h>
+#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__APPLE__)
+#define CNS_AVX2_DOUBLE_RUNTIME
+#include <immintrin.h>
+#endif
+#elif defined(USE_AVX2)
 #define CNS_AVX2_FLOAT
 #include <immintrin.h>
+#endif
+
+#if defined(CNS_AVX2_FLOAT) || defined(CNS_AVX2_DOUBLE) || defined(CNS_AVX2_DOUBLE_RUNTIME)
 namespace
 {
 // compress_lut[m] lists the positions of the set bits of the 4-bit mask m, packed to
@@ -26,6 +41,16 @@ alignas(16) const int compress_lut[16][4] = {
 	{2,0,0,0}, {0,2,0,0}, {1,2,0,0}, {0,1,2,0},
 	{3,0,0,0}, {0,3,0,0}, {1,3,0,0}, {0,1,3,0},
 	{2,3,0,0}, {0,2,3,0}, {1,2,3,0}, {0,1,2,3} };
+}
+#endif
+
+#if defined(CNS_AVX2_DOUBLE_RUNTIME)
+namespace
+{
+inline bool cpu_supports_avx2_popcnt()
+{
+	return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt");
+}
 }
 #endif
 
@@ -436,6 +461,85 @@ NeighborhoodSearch::update_hash_table(std::vector<unsigned int>& to_delete)
 //   2. Clear all neighbor lists.
 //   3. Copy the ids and positions of all points, ordered by cell, into contiguous buffers.
 //   4. The actual search.
+#if defined(CNS_AVX2_DOUBLE) || defined(CNS_AVX2_DOUBLE_RUNTIME)
+// AVX2 double-precision search for all searching points in cell `e` against the
+// collected `n_cells` neighboring cells.
+// Processes 4 candidates per iteration using non-FMA mul+add to match the scalar
+// distance test bit-for-bit, with branchless compress_lut hit compaction.
+#if defined(CNS_AVX2_DOUBLE_RUNTIME)
+__attribute__((target("avx2,popcnt")))
+#endif
+static void search_cell_avx2_double(
+	unsigned int const a_begin,
+	unsigned int const a_end,
+	unsigned int const* cells,
+	unsigned int const n_cells,
+	unsigned int const* cell_start,
+	PointID const* cell_ids,
+	double const* cx,
+	double const* cy,
+	double const* cz,
+	double const r2,
+	unsigned int const n_sets,
+	unsigned char const* active,
+	unsigned char const* searching,
+	std::vector<std::vector<std::vector<unsigned int>>>* const* set_neighbors,
+	unsigned int* hits)
+{
+	__m256d const vr2 = _mm256_set1_pd(r2);
+
+	for (unsigned int a = a_begin; a < a_end; a++)
+	{
+		PointID const va = cell_ids[a];
+		unsigned int const sa = va.point_set_id;
+		if (!searching[sa])
+			continue;
+
+		unsigned char const* act = &active[sa * n_sets];
+		__m256d const ax = _mm256_set1_pd(cx[a]);
+		__m256d const ay = _mm256_set1_pd(cy[a]);
+		__m256d const az = _mm256_set1_pd(cz[a]);
+		auto& neighbors = *set_neighbors[sa];
+
+		for (unsigned int c = 0; c < n_cells; c++)
+		{
+			unsigned int const b_begin = cell_start[cells[c]];
+			unsigned int const b_end = cell_start[cells[c] + 1];
+			unsigned int n_hits = 0;
+
+			for (unsigned int b = b_begin; b < b_end; b += 4)
+			{
+				__m256d const dx = _mm256_sub_pd(ax, _mm256_loadu_pd(cx + b));
+				__m256d const dy = _mm256_sub_pd(ay, _mm256_loadu_pd(cy + b));
+				__m256d const dz = _mm256_sub_pd(az, _mm256_loadu_pd(cz + b));
+				__m256d l2 = _mm256_mul_pd(dx, dx);
+				l2 = _mm256_add_pd(l2, _mm256_mul_pd(dy, dy));
+				l2 = _mm256_add_pd(l2, _mm256_mul_pd(dz, dz));
+				int m = _mm256_movemask_pd(_mm256_cmp_pd(l2, vr2, _CMP_LT_OQ));
+				unsigned int const rest = b_end - b;
+				if (rest < 4)
+					m &= (1 << rest) - 1;
+
+				__m128i idx = _mm_add_epi32(_mm_set1_epi32(static_cast<int>(b)),
+					_mm_load_si128(reinterpret_cast<__m128i const*>(compress_lut[m])));
+				_mm_storeu_si128(reinterpret_cast<__m128i*>(hits + n_hits), idx);
+				n_hits += static_cast<unsigned int>(_mm_popcnt_u32(static_cast<unsigned int>(m)));
+			}
+
+			for (unsigned int h = 0; h < n_hits; h++)
+			{
+				unsigned int const hb = hits[h];
+				if (hb == a)
+					continue;
+				PointID const vb = cell_ids[hb];
+				if (act[vb.point_set_id])
+					neighbors[vb.point_set_id][va.point_id].push_back(vb.point_id);
+			}
+		}
+	}
+}
+#endif
+
 void
 NeighborhoodSearch::query()
 {
@@ -450,12 +554,18 @@ NeighborhoodSearch::query()
 	std::vector<unsigned char> active(n_sets * n_sets);
 	std::vector<unsigned char> searching(n_sets);
 	std::vector<Real const*> positions(n_sets);
+#if defined(CNS_AVX2_DOUBLE) || defined(CNS_AVX2_DOUBLE_RUNTIME)
+	std::vector<std::vector<std::vector<std::vector<unsigned int>>>*> set_neighbors(n_sets);
+#endif
 	for (unsigned int i = 0; i < n_sets; i++)
 	{
 		for (unsigned int j = 0; j < n_sets; j++)
 			active[i * n_sets + j] = m_activation_table.is_active(i, j);
 		searching[i] = m_activation_table.is_searching_neighbors(i);
 		positions[i] = m_point_sets[i].m_x;
+#if defined(CNS_AVX2_DOUBLE) || defined(CNS_AVX2_DOUBLE_RUNTIME)
+		set_neighbors[i] = &m_point_sets[i].m_neighbors;
+#endif
 	}
 
 	// --- Phase 2: clear all neighbor lists --------------------------------------------
@@ -507,7 +617,10 @@ NeighborhoodSearch::query()
 	}
 	unsigned int const n_total = m_cell_start[n_entries];
 	m_cell_ids.resize(n_total);
-#ifdef CNS_AVX2_FLOAT
+#if defined(CNS_AVX2_DOUBLE_RUNTIME)
+	bool const use_avx2_double = cpu_supports_avx2_popcnt();
+#endif
+#if defined(CNS_AVX2_FLOAT)
 	// AVX2: structure-of-arrays layout, i.e. all x, then all y, then all z coordinates,
 	// so that 8 consecutive candidates can be loaded with one instruction:
 	//   m_cell_x[s], m_cell_x[stride + s], m_cell_x[2*stride + s] : position of slot s
@@ -515,6 +628,34 @@ NeighborhoodSearch::query()
 	// read up to 7 slots past the end of a cell (the results are masked out).
 	std::size_t const stride = static_cast<std::size_t>(n_total) + 8;
 	m_cell_x.resize(3 * stride);
+#elif defined(CNS_AVX2_DOUBLE)
+	// AVX2 double: padded structure-of-arrays layout (all x, then all y, then all z).
+	// Each array is padded by 4 entries so the 4-wide AVX2 loop can safely load 4 doubles
+	// past the last slot of a cell (the extra lanes are masked out).
+	std::size_t const stride = static_cast<std::size_t>(n_total) + 4;
+	m_cell_x.resize(3 * stride);
+	for (std::size_t p = 0; p < 4; p++)
+	{
+		m_cell_x[n_total + p] = 0.0;
+		m_cell_x[stride + n_total + p] = 0.0;
+		m_cell_x[2 * stride + n_total + p] = 0.0;
+	}
+#elif defined(CNS_AVX2_DOUBLE_RUNTIME)
+	std::size_t const stride = use_avx2_double ? (static_cast<std::size_t>(n_total) + 4) : 0;
+	if (use_avx2_double)
+	{
+		m_cell_x.resize(3 * stride);
+		for (std::size_t p = 0; p < 4; p++)
+		{
+			m_cell_x[n_total + p] = 0.0;
+			m_cell_x[stride + n_total + p] = 0.0;
+			m_cell_x[2 * stride + n_total + p] = 0.0;
+		}
+	}
+	else
+	{
+		m_cell_x.resize(3 * static_cast<std::size_t>(n_total));
+	}
 #else
 	m_cell_x.resize(3 * static_cast<std::size_t>(n_total));
 #endif
@@ -529,11 +670,26 @@ NeighborhoodSearch::query()
 		{
 			PointID const& id = entry.indices[k];
 			Real const* x = positions[id.point_set_id] + 3 * id.point_id;
-#ifdef CNS_AVX2_FLOAT
+#if defined(CNS_AVX2_FLOAT) || defined(CNS_AVX2_DOUBLE)
 			std::size_t const s = start + k;
 			m_cell_x[s] = x[0];
 			m_cell_x[stride + s] = x[1];
 			m_cell_x[2 * stride + s] = x[2];
+#elif defined(CNS_AVX2_DOUBLE_RUNTIME)
+			if (use_avx2_double)
+			{
+				std::size_t const s = start + k;
+				m_cell_x[s] = x[0];
+				m_cell_x[stride + s] = x[1];
+				m_cell_x[2 * stride + s] = x[2];
+			}
+			else
+			{
+				Real* y = &m_cell_x[3 * static_cast<std::size_t>(start + k)];
+				y[0] = x[0];
+				y[1] = x[1];
+				y[2] = x[2];
+			}
 #else
 			Real* y = &m_cell_x[3 * static_cast<std::size_t>(start + k)];
 			y[0] = x[0];
@@ -548,12 +704,23 @@ NeighborhoodSearch::query()
 	Real const r2 = m_r2;
 	unsigned int const* cell_start = m_cell_start.data();
 	PointID const* cell_ids = m_cell_ids.data();
-#ifdef CNS_AVX2_FLOAT
+#if defined(CNS_AVX2_FLOAT)
 	Real const* cx = m_cell_x.data();
 	Real const* cy = cx + stride;
 	Real const* cz = cy + stride;
 	__m256 const vr2 = _mm256_set1_ps(r2);
 	unsigned int const hits_padding = 8;  // the AVX loop writes up to 8 entries past n_hits
+#elif defined(CNS_AVX2_DOUBLE)
+	Real const* cx = m_cell_x.data();
+	Real const* cy = cx + stride;
+	Real const* cz = cy + stride;
+	unsigned int const hits_padding = 4;  // the AVX2 double loop writes 4 entries at hits + n_hits
+#elif defined(CNS_AVX2_DOUBLE_RUNTIME)
+	Real const* cell_x = m_cell_x.data();
+	Real const* cx = cell_x;
+	Real const* cy = cx + stride;
+	Real const* cz = cy + stride;
+	unsigned int const hits_padding = use_avx2_double ? 4u : 0u;
 #else
 	Real const* cell_x = m_cell_x.data();
 	unsigned int const hits_padding = 0;
@@ -599,6 +766,22 @@ NeighborhoodSearch::query()
 			}
 
 			// 4b) For every point a of this cell, test all points b of the collected cells.
+#if defined(CNS_AVX2_DOUBLE)
+			search_cell_avx2_double(
+				cell_start[e], cell_start[e + 1], cells.data(), n_cells,
+				cell_start, cell_ids, cx, cy, cz, r2,
+				n_sets, active.data(), searching.data(), set_neighbors.data(), hits);
+#else
+#if defined(CNS_AVX2_DOUBLE_RUNTIME)
+			if (use_avx2_double)
+			{
+				search_cell_avx2_double(
+					cell_start[e], cell_start[e + 1], cells.data(), n_cells,
+					cell_start, cell_ids, cx, cy, cz, r2,
+					n_sets, active.data(), searching.data(), set_neighbors.data(), hits);
+				continue;
+			}
+#endif
 			for (unsigned int a = cell_start[e]; a < cell_start[e + 1]; a++)
 			{
 				PointID const va = cell_ids[a];
@@ -607,7 +790,7 @@ NeighborhoodSearch::query()
 					continue;
 
 				unsigned char const* act = &active[sa * n_sets];  // row of a's point set
-#ifdef CNS_AVX2_FLOAT
+#if defined(CNS_AVX2_FLOAT)
 				// position of a, broadcast to all 8 lanes
 				__m256 const ax = _mm256_set1_ps(cx[a]);
 				__m256 const ay = _mm256_set1_ps(cy[a]);
@@ -632,7 +815,7 @@ NeighborhoodSearch::query()
 					unsigned int const b_begin = cell_start[cells[c]];
 					unsigned int const b_end = cell_start[cells[c] + 1];
 					unsigned int n_hits = 0;
-#ifdef CNS_AVX2_FLOAT
+#if defined(CNS_AVX2_FLOAT)
 					// AVX2 version of the same idea, 8 candidates per iteration:
 					//   - compute the 8 squared distances and compare them with r2,
 					//   - movemask turns the 8 comparison results into an 8-bit mask m,
@@ -696,6 +879,7 @@ NeighborhoodSearch::query()
 					}
 				}
 			}
+#endif
 		}
 	}
 }
